@@ -1,0 +1,103 @@
+name: Verify and publish ARK Tool release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Two-part version, for example 0.7"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: promote-release-${{ inputs.version }}
+  cancel-in-progress: false
+
+jobs:
+  verify-and-publish:
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_VERSION: ${{ inputs.version }}
+      UPDATE_PUBLIC_KEY: 7pXymcxRQ9QapZsHWDp7gfLmhwGNSw1vc84eaIszYdo=
+    steps:
+      - name: Download draft release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "Use a two-part version such as 0.7." >&2
+            exit 1
+          fi
+          tag="v${RELEASE_VERSION}"
+          if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft)" != "true" ]]; then
+            echo "Release $tag must exist and still be a draft." >&2
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/release"
+          gh release download "$tag" \
+            --pattern "ARK-Tool-Setup.exe" \
+            --pattern "ARK-Tool-Setup.exe.sha256" \
+            --pattern "ARK-Tool-Setup.exe.update.json" \
+            --dir "$RUNNER_TEMP/release"
+
+      - name: Verify signed release manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const crypto = require('crypto');
+          const fs = require('fs');
+          const path = require('path');
+
+          const root = path.join(process.env.RUNNER_TEMP, 'release');
+          const installerPath = path.join(root, 'ARK-Tool-Setup.exe');
+          const checksumPath = path.join(root, 'ARK-Tool-Setup.exe.sha256');
+          const manifestPath = path.join(root, 'ARK-Tool-Setup.exe.update.json');
+          for (const filePath of [installerPath, checksumPath, manifestPath]) {
+            if (!fs.statSync(filePath).isFile()) throw new Error(`Missing release asset: ${path.basename(filePath)}`);
+          }
+
+          const installer = fs.readFileSync(installerPath);
+          const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+          const version = process.env.RELEASE_VERSION;
+          const expectedUrl = `https://github.com/${process.env.GH_REPO}/releases/download/v${version}/ARK-Tool-Setup.exe`;
+          const sha256 = crypto.createHash('sha256').update(installer).digest('hex');
+          const sizeBytes = installer.length;
+          const checksum = fs.readFileSync(checksumPath, 'ascii').trim();
+
+          if (manifest.version !== version) throw new Error('Manifest version mismatch.');
+          if (manifest.download_url !== expectedUrl) throw new Error('Manifest download URL mismatch.');
+          if (manifest.sha256 !== sha256) throw new Error('Installer SHA-256 mismatch.');
+          if (manifest.size_bytes !== sizeBytes) throw new Error('Installer size mismatch.');
+          if (checksum !== `${sha256}  ARK-Tool-Setup.exe`) throw new Error('Checksum asset mismatch.');
+
+          const publicRaw = Buffer.from(process.env.UPDATE_PUBLIC_KEY, 'base64');
+          const signature = Buffer.from(String(manifest.signature || ''), 'base64');
+          if (publicRaw.length !== 32 || signature.length !== 64) throw new Error('Invalid Ed25519 material.');
+          const spkiPrefix = Buffer.from('302a300506032b6570032100', 'hex');
+          const publicKey = crypto.createPublicKey({
+            key: Buffer.concat([spkiPrefix, publicRaw]),
+            format: 'der',
+            type: 'spki',
+          });
+          const payload = JSON.stringify({
+            download_url: manifest.download_url,
+            sha256: manifest.sha256,
+            size_bytes: manifest.size_bytes,
+            version: manifest.version,
+          });
+          if (!crypto.verify(null, Buffer.from(payload, 'utf8'), publicKey, signature)) {
+            throw new Error('Ed25519 release signature mismatch.');
+          }
+          NODE
+
+      - name: Publish verified draft
+        shell: bash
+        run: gh release edit "v${RELEASE_VERSION}" --draft=false --latest
